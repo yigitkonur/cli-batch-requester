@@ -1,215 +1,129 @@
-high-throughput batch API client for LLM workloads. load-balances across endpoints, retries with backoff, streams results to disk. written in Rust.
+# CLI Batch Requester
 
-```
-cbr -i requests.jsonl -o results.jsonl
-```
+`cbr` reads JSONL, sends concurrent HTTP POST requests to one or more compatible endpoints and records responses as they complete. Use a service you control or have permission to call.
 
-that's it. 100k requests, zero babysitting.
+## Build and try it
 
-[![crates.io](https://img.shields.io/crates/v/cli-batch-requester.svg?style=flat-square)](https://crates.io/crates/cli-batch-requester)
-[![rust](https://img.shields.io/badge/rust-1.75+-93450a.svg?style=flat-square)](https://www.rust-lang.org/)
-[![license](https://img.shields.io/badge/license-MIT-grey.svg?style=flat-square)](https://opensource.org/licenses/MIT)
+Build from a checkout with Rust 1.88 or later and a C toolchain for the TLS dependency.
 
----
-
-## what it does
-
-- **10k+ req/sec** on modest hardware (Tokio async runtime, work-stealing)
-- **weighted load balancing** across multiple endpoints/API keys
-- **exponential backoff with jitter** — respects rate limits, no thundering herd
-- **streaming output** — results hit disk as they complete, crash-safe
-- **per-endpoint health tracking** — unhealthy endpoints get cooled off automatically
-- **connection pooling** — HTTP/2 keep-alive, no repeated TCP handshakes
-
-## install
-
-```bash
-cargo install cli-batch-requester
+```sh
+cargo install --locked --path .
+LOCAL_API_KEY=synthetic cbr -i examples/requests.jsonl -c examples/config.json --dry-run
 ```
 
-or build from source:
+The dry run checks the input path and effective configuration without sending requests or opening outputs. The [example configuration](examples/config.json) uses local servers. For a real batch, point the client at a running JSON API that accepts the request format below.
 
-```bash
-git clone https://github.com/yigitkonur/cli-batch-requester.git
-cd cli-batch-requester && cargo build --release
+```sh
+export CBR_ENDPOINT_URL=http://127.0.0.1:8080/v1/chat/completions
+export CBR_MODEL=example-model
+cbr -i examples/requests.jsonl -o results.jsonl -e errors.jsonl
 ```
 
-## usage
+Use `--config endpoints.json` to distribute traffic across an endpoint list. All targets must accept the same input data and custom headers, including on retries.
 
-### basic
+## Input and results
 
-```bash
-cbr -i requests.jsonl -o results.jsonl
-
-# crank it up
-cbr -i data.jsonl -o out.jsonl --rate 10000 --workers 200
-```
-
-### with multiple endpoints
-
-```bash
-cbr -i requests.jsonl -o results.jsonl --config endpoints.json
-```
-
-### via environment
-
-```bash
-export CBR_ENDPOINT_URL="https://api.openai.com/v1/completions"
-export CBR_API_KEY="sk-..."
-export CBR_MODEL="gpt-4"
-cbr -i requests.jsonl -o results.jsonl
-```
-
-### input format
-
-one JSON object per line:
+Use one JSON object per line. An `input` string becomes a single user message in `messages`, with the endpoint's optional `model`. A non-null `body` takes precedence and is sent unchanged.
 
 ```jsonl
-{"input": "What is the capital of France?"}
-{"input": "Explain quantum computing in simple terms."}
+{"id":"a","input":"What is the capital of France?","headers":{"X-Trace":"example"}}
+{"id":"b","body":{"query":"second request"}}
 ```
 
-or with full request bodies:
+For a completed run with `-o`, every nonblank line appears once in either the success or error file. Results can arrive out of order. Match them by the one-based physical `line_number`, which counts blank lines too. Extra input fields such as `id` go under `request_metadata`. This field is omitted when empty. Headers are sent separately and never copied into this metadata.
+
+Example success in `results.jsonl`
 
 ```jsonl
-{"body": {"messages": [{"role": "user", "content": "Hello!"}], "model": "gpt-4"}}
+{"input":"What is the capital of France?","response":{"answer":"Paris"},"line_number":1,"request_metadata":{"id":"a"},"metadata":{"endpoint":"http://127.0.0.1:8080/v1/chat/completions","latency_ms":23,"attempts":1}}
 ```
 
-### output
-
-successes go to your output file:
+Example failure in `errors.jsonl`
 
 ```jsonl
-{"input": "...", "response": {"choices": [...]}, "metadata": {"endpoint": "...", "latency_ms": 234, "attempts": 1}}
+{"body":{"query":"second request"},"request_metadata":{"id":"b"},"error":"HTTP 400: invalid query","status_code":400,"line_number":2,"attempts":1}
 ```
 
-failures go to `errors.jsonl`:
+- Missing input and body, malformed JSON, invalid UTF-8 and invalid request headers produce error rows with zero attempts. A malformed row may have only a line number for correlation.
+- Supply up to 256 custom headers. Host, authorization, proxy authorization, connection and HTTP framing headers are reserved. Header names must be unique ignoring case. Configure bearer credentials on the endpoint.
+- Successful responses must contain JSON. A non-JSON success status is recorded as an error. The client includes up to 500 bytes of an HTTP error body, truncated at a UTF-8 boundary. Treat both files as sensitive because they can contain request and server data.
+- Outputs are **replaced** at the start of a run. Keep input, success and error files distinct. Aliased paths, including hard links, are rejected before truncation. Without `-o`, successes are counted and discarded.
+- Reading pauses when the worker pool is full. A single writer flushes each row, so a slow disk applies backpressure. Memory scales with active rows and individual payload sizes. Each input line and successful response must fit in memory. A flush does not guarantee persistence after a power loss.
 
-```jsonl
-{"input": "...", "error": "HTTP 429: Rate limit exceeded", "status_code": 429, "attempts": 3}
-```
+## Configuration
 
-## configuration
+For rate, workers, timeout and attempts, explicit flags override environment variables, which override file settings, which override defaults. File durations accept strings such as `"100ms"`, `"30s"` and `"30"` (seconds).
 
-### CLI flags
+| Flag | Environment | JSON field | Default |
+| --- | --- | --- | --- |
+| `-i, --input` | `CBR_INPUT` | — | required |
+| `-o, --output` | `CBR_OUTPUT` | — | count only |
+| `-e, --errors` | `CBR_ERRORS` | — | errors.jsonl |
+| `-c, --config` | `CBR_CONFIG` | — | one endpoint |
+| `-r, --rate` | `CBR_RATE` | `request.rate_limit` | 1000 attempts/s |
+| `-w, --workers` | `CBR_WORKERS` | `request.workers` | 50 |
+| `-t, --timeout` | `CBR_TIMEOUT` | `request.timeout` | 30 seconds per attempt |
+| `-a, --max-attempts` | `CBR_MAX_ATTEMPTS` | `retry.max_attempts` | 3 including the first |
+| `-v, --verbose` | `CBR_VERBOSE` | — | off |
+| `--json-logs` | `CBR_JSON_LOGS` | — | off |
+| `--no-progress` | `CBR_NO_PROGRESS` | — | off |
+| `--dry-run` | `CBR_DRY_RUN` | — | off |
+| `--fail-on-error` | `CBR_FAIL_ON_ERROR` | — | off |
 
-```
-OPTIONS:
-    -i, --input <FILE>        JSONL input file
-    -o, --output <FILE>       output file for successful responses
-    -e, --errors <FILE>       error output [default: errors.jsonl]
-    -r, --rate <N>            max requests/sec [default: 1000]
-    -w, --workers <N>         concurrent workers [default: 50]
-    -t, --timeout <SECS>      request timeout [default: 30]
-    -a, --max-attempts <N>    retry attempts [default: 3]
-    -c, --config <FILE>       endpoint config file (JSON)
-    -v, --verbose             debug logging
-        --json-logs           structured JSON logs
-        --no-progress         disable progress bar
-        --dry-run             validate without processing
-```
+Without a config file, `CBR_ENDPOINT_URL` defaults to `http://localhost:8080/v1/completions`. `CBR_API_KEY` and `CBR_MODEL` are optional. With a config file the `endpoints` array supplies URLs, keys and models. Only whole-value API key references such as `"api_key": "${LOCAL_API_KEY}"` are expanded. Missing or empty referenced keys stop the run before processing.
 
-all flags also work as env vars with `CBR_` prefix.
+### Scheduling and retries
 
-### endpoint config
+- Each endpoint has a positive `weight` (default 1) and `max_concurrent` (default 100). Selection is weighted among available endpoints. Busy workers wait for capacity. HTTP connections are pooled with HTTP/2 support when negotiated. Redirects are disabled.
+- A shared rate limiter applies to **every attempt** and allows an initial burst of one second's quota. Network failures, HTTP 429 and 5xx are retried. Other statuses are terminal. Three consecutive transient failures trigger a 30-second cooldown. When all endpoints are cooling down, work waits.
+- Retry delays start at `retry.initial_backoff` (100ms), grow by `retry.multiplier` (2), include ±25% jitter and are capped at `retry.max_backoff` (10s). A valid `Retry-After` in seconds or HTTP-date sets a minimum wait for that endpoint and the retry. Another available endpoint is preferred on retry.
+- A timeout or interruption may occur after the server received the POST. For operations with side effects, use the service's idempotency mechanism or set `--max-attempts 1`.
 
-for multiple endpoints with weighted distribution:
+## Exit status and automation
 
-```json
-{
-  "endpoints": [
-    {
-      "url": "https://api.openai.com/v1/completions",
-      "weight": 2,
-      "api_key": "sk-key-1",
-      "model": "gpt-4",
-      "max_concurrent": 100
-    },
-    {
-      "url": "https://api.openai.com/v1/completions",
-      "weight": 1,
-      "api_key": "sk-key-2",
-      "model": "gpt-4",
-      "max_concurrent": 50
-    }
-  ],
-  "request": {
-    "timeout": "30s",
-    "rate_limit": 5000,
-    "workers": 100
-  },
-  "retry": {
-    "max_attempts": 3,
-    "initial_backoff": "100ms",
-    "max_backoff": "10s",
-    "multiplier": 2.0
-  }
-}
-```
+With `--json-logs`, diagnostics go to stderr and a completed run prints one summary object to stdout. Check `total_processed`, `success_count` and `failure_count`.
 
-## library usage
+| Code | Meaning |
+| --- | --- |
+| 0 | Completed with at least one success, empty input or valid dry run |
+| 1 | All rows failed, any row failed with `--fail-on-error`, or a fatal configuration or I/O error occurred |
+| 2 | Invalid CLI usage |
+| 130 | Ctrl+C interrupted processing |
+
+Ctrl+C cancels requests and continues scanning the file to record unfinished and unsent rows as errors. A completed drain has summary status `interrupted`. A fatal I/O failure stops the run immediately and leaves potentially partial files without a completion summary.
+
+## Rust library
 
 ```rust
-use cli_batch_requester::{Config, EndpointConfig, Processor};
+use cli_batch_requester::{Config, Processor};
+use std::path::Path;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = Config {
-        endpoints: vec![EndpointConfig {
-            url: "https://api.example.com/v1/completions".to_string(),
-            weight: 1,
-            api_key: Some("your-key".to_string()),
-            model: Some("gpt-4".to_string()),
-            max_concurrent: 100,
-        }],
-        ..Default::default()
-    };
-
+    let config = Config::from_file(Path::new("endpoints.json"))?;
     let processor = Processor::new(config)?;
-    processor.process_file(
+    let result = processor.process_file(
         "requests.jsonl".into(),
         Some("results.jsonl".into()),
         "errors.jsonl".into(),
-        true,
-    ).await?.print_summary();
-
+        false,
+    ).await?;
+    result.print_summary();
     Ok(())
 }
 ```
 
-## troubleshooting
+The library leaves signal handling to the caller. Pass a Tokio `CancellationToken` as the last argument to `process_file_with_cancellation` to enable the same drain. Each file has its own counts. Processor reuse shares endpoint health, the HTTP pool and rate limit.
 
-| problem | fix |
-|:---|:---|
-| "too many open files" | `ulimit -n 65535` |
-| connection timeouts | increase `--timeout` or reduce `--workers` |
-| 429 rate limit errors | lower `--rate` or add more API keys |
-| high memory usage | reduce `--workers` |
-| OpenSSL build errors | `apt install libssl-dev` or use `--features rustls` |
+## Development
 
-## project structure
-
-```
-src/
-  lib.rs        — library entry point
-  main.rs       — CLI
-  config.rs     — configuration
-  client.rs     — HTTP client + retry logic
-  endpoint.rs   — load balancer
-  processor.rs  — processing orchestration
-  request.rs    — request/response types
-  tracker.rs    — statistics
-  error.rs      — error types
+```sh
+cargo fmt --check
+cargo check --locked --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-## contributing
+The CLI tests use temporary directories, isolated environments and loopback servers. The SIGINT and file-size limit tests run on Unix. The Criterion benchmarks cover parsing and endpoint selection only.
 
-```bash
-cargo test && cargo fmt && cargo clippy
-```
-
-PRs welcome.
-
-## license
-
-MIT
+MIT licensed.

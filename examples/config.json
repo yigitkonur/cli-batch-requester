@@ -1,17 +1,17 @@
 {
   "endpoints": [
     {
-      "url": "https://api.openai.com/v1/chat/completions",
+      "url": "http://127.0.0.1:8080/v1/chat/completions",
       "weight": 2,
-      "api_key": "${OPENAI_API_KEY}",
-      "model": "gpt-4o-mini",
+      "api_key": "${LOCAL_API_KEY}",
+      "model": "example-model",
       "max_concurrent": 100
     },
     {
-      "url": "https://api.anthropic.com/v1/messages",
+      "url": "http://127.0.0.1:8081/v1/chat/completions",
       "weight": 1,
-      "api_key": "${ANTHROPIC_API_KEY}",
-      "model": "claude-3-haiku-20240307",
+      "api_key": "${LOCAL_API_KEY}",
+      "model": "example-model",
       "max_concurrent": 50
     }
   ],

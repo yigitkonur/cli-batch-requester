@@ -2,9 +2,6 @@
 //!
 //! High-performance async API client with load balancing for batch LLM processing.
 //!
-//! CLI Batch Requester is designed to handle massive throughput (10,000+ requests per second)
-//! with intelligent load balancing, automatic retries, and comprehensive error handling.
-//!
 //! ## Features
 //!
 //! - **Weighted Load Balancing**: Distribute requests across multiple endpoints based on weights
@@ -25,7 +22,7 @@
 //!             url: "https://api.example.com/v1/completions".to_string(),
 //!             weight: 1,
 //!             api_key: Some("your-api-key".to_string()),
-//!             model: Some("gpt-4".to_string()),
+//!             model: Some("example-model".to_string()),
 //!             max_concurrent: 100,
 //!         }],
 //!         ..Default::default()
@@ -76,14 +73,3 @@ pub use tracker::{StatsSnapshot, StatsTracker};
 
 /// Library version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Default configuration for quick setup.
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            endpoints: vec![],
-            request: RequestConfig::default(),
-            retry: RetryConfig::default(),
-        }
-    }
-}

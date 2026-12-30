@@ -10,6 +10,10 @@ use thiserror::Error;
 #[derive(Error, Debug)]
 #[allow(missing_docs)]
 pub enum CbrError {
+    /// Failed to identify open files before truncation.
+    #[error("failed to compare input and output files: {0}")]
+    FileIdentity(#[source] std::io::Error),
+
     /// Failed to read the input file.
     #[error("failed to read input file '{path}': {source}")]
     InputFileRead {

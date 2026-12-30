@@ -7,7 +7,7 @@ use crate::error::{CbrError, Result};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// CLI arguments for the CLI Batch Requester client.
@@ -17,14 +17,12 @@ use std::time::Duration;
     author = "Yiğit Konur <yigit@wope.com>",
     version,
     about = "High-performance async API client with load balancing",
-    long_about = "CLI Batch Requester is a high-performance API client designed for batch LLM processing.\n\n\
-                  It supports weighted load balancing, automatic retries with exponential backoff,\n\
-                  and can handle 10,000+ requests per second on modest hardware.",
     after_help = "EXAMPLES:\n    \
         cbr --input requests.jsonl --output results.jsonl\n    \
         cbr -i data.jsonl -o out.jsonl --rate 5000 --workers 100\n    \
         cbr --config endpoints.json --input batch.jsonl"
 )]
+#[expect(clippy::struct_excessive_bools, reason = "independent CLI switches")]
 pub struct Args {
     /// Path to the JSONL file containing requests
     #[arg(short, long, env = "CBR_INPUT")]
@@ -39,20 +37,20 @@ pub struct Args {
     pub errors: PathBuf,
 
     /// Maximum requests per second
-    #[arg(short, long, default_value = "1000", env = "CBR_RATE")]
-    pub rate: u32,
+    #[arg(short, long, env = "CBR_RATE")]
+    pub rate: Option<u32>,
 
-    /// Maximum retry attempts per request
-    #[arg(short = 'a', long, default_value = "3", env = "CBR_MAX_ATTEMPTS")]
-    pub max_attempts: u32,
+    /// Maximum attempts per request, including the first
+    #[arg(short = 'a', long, env = "CBR_MAX_ATTEMPTS")]
+    pub max_attempts: Option<u32>,
 
     /// Number of concurrent workers
-    #[arg(short, long, default_value = "50", env = "CBR_WORKERS")]
-    pub workers: usize,
+    #[arg(short, long, env = "CBR_WORKERS")]
+    pub workers: Option<usize>,
 
     /// Request timeout in seconds
-    #[arg(short, long, default_value = "30", env = "CBR_TIMEOUT")]
-    pub timeout: u64,
+    #[arg(short, long, env = "CBR_TIMEOUT")]
+    pub timeout: Option<u64>,
 
     /// Path to endpoint configuration file (JSON)
     #[arg(short, long, env = "CBR_CONFIG")]
@@ -70,13 +68,18 @@ pub struct Args {
     #[arg(long, env = "CBR_NO_PROGRESS")]
     pub no_progress: bool,
 
+    /// Exit with status 1 even when only some rows fail
+    #[arg(long, env = "CBR_FAIL_ON_ERROR")]
+    pub fail_on_error: bool,
+
     /// Dry run - validate config without sending requests
-    #[arg(long)]
+    #[arg(long, env = "CBR_DRY_RUN")]
     pub dry_run: bool,
 }
 
 impl Args {
     /// Parse CLI arguments.
+    #[must_use]
     pub fn parse_args() -> Self {
         Self::parse()
     }
@@ -114,7 +117,7 @@ fn default_max_concurrent() -> u32 {
 }
 
 /// Full application configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// API endpoints for load balancing.
     pub endpoints: Vec<EndpointConfig>,
@@ -213,120 +216,181 @@ fn default_multiplier() -> f64 {
     2.0
 }
 
-impl Config {
-    /// Load configuration from a file.
-    pub fn from_file(path: &PathBuf) -> Result<Self> {
-        let content = std::fs::read_to_string(path).map_err(|e| CbrError::InputFileRead {
-            path: path.clone(),
-            source: e,
-        })?;
-
-        serde_json::from_str(&content).map_err(|e| CbrError::JsonParse { line: 0, source: e })
+impl EndpointConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let url = reqwest::Url::parse(&self.url)
+            .map_err(|_| CbrError::InvalidConfig("invalid endpoint URL".into()))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(CbrError::InvalidConfig(
+                "expected an HTTP(S) URL without user credentials".into(),
+            ));
+        }
+        if self.weight == 0
+            || self.max_concurrent == 0
+            || self.max_concurrent as usize > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(CbrError::InvalidConfig(
+                "weight and max_concurrent must be positive and within platform limits".into(),
+            ));
+        }
+        if let Some(key) = &self.api_key
+            && (key.trim().is_empty() || reqwest::header::HeaderValue::from_str(key).is_err())
+        {
+            return Err(CbrError::InvalidConfig("invalid or empty API key".into()));
+        }
+        Ok(())
     }
 
-    /// Create configuration from CLI arguments.
-    pub fn from_args(args: &Args) -> Result<Self> {
-        let config = if let Some(config_path) = &args.config {
-            let mut config = Self::from_file(config_path)?;
-            // Override with CLI args
-            config.request.rate_limit = args.rate;
-            config.request.workers = args.workers;
-            config.request.timeout = Duration::from_secs(args.timeout);
-            config.retry.max_attempts = args.max_attempts;
-            config
-        } else {
-            // Use default endpoint from environment or error
-            let endpoint = EndpointConfig {
-                url: std::env::var("CBR_ENDPOINT_URL")
-                    .unwrap_or_else(|_| "http://localhost:8080/v1/completions".to_string()),
-                weight: 1,
-                api_key: std::env::var("CBR_API_KEY").ok(),
-                model: std::env::var("CBR_MODEL").ok(),
-                max_concurrent: 100,
-            };
+    /// URL for summaries and result files, omitting query parameters and fragments.
+    #[must_use]
+    pub fn display_url(&self) -> &str {
+        self.url.split(['?', '#']).next().unwrap_or_default()
+    }
+}
 
+impl Config {
+    /// Load a config and resolve whole-value API key references.
+    ///
+    /// # Errors
+    /// Returns a file, JSON or missing environment variable error.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path).map_err(|source| CbrError::InputFileRead {
+            path: path.to_owned(),
+            source,
+        })?;
+        let mut config: Self =
+            serde_json::from_str(&content).map_err(|source| CbrError::JsonParse {
+                line: source.line(),
+                source,
+            })?;
+        for endpoint in &mut config.endpoints {
+            if let Some(name) = endpoint
+                .api_key
+                .as_deref()
+                .and_then(|v| v.strip_prefix("${"))
+                .and_then(|v| v.strip_suffix('}'))
+            {
+                if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    return Err(CbrError::InvalidConfig("invalid API key reference".into()));
+                }
+                endpoint.api_key = Some(std::env::var(name).map_err(|_| {
+                    CbrError::InvalidConfig(format!("missing API key environment variable {name}"))
+                })?);
+            }
+        }
+        Ok(config)
+    }
+
+    /// Merge explicit CLI options (including Clap environment values) over file defaults.
+    ///
+    /// # Errors
+    /// Returns a load or validation error.
+    pub fn from_args(args: &Args) -> Result<Self> {
+        let mut config = if let Some(path) = &args.config {
+            Self::from_file(path)?
+        } else {
             Self {
-                endpoints: vec![endpoint],
-                request: RequestConfig {
-                    timeout: Duration::from_secs(args.timeout),
-                    rate_limit: args.rate,
-                    workers: args.workers,
-                },
-                retry: RetryConfig {
-                    max_attempts: args.max_attempts,
-                    ..Default::default()
-                },
+                endpoints: vec![EndpointConfig {
+                    url: std::env::var("CBR_ENDPOINT_URL")
+                        .unwrap_or_else(|_| "http://localhost:8080/v1/completions".into()),
+                    weight: default_weight(),
+                    api_key: std::env::var("CBR_API_KEY").ok(),
+                    model: std::env::var("CBR_MODEL").ok(),
+                    max_concurrent: default_max_concurrent(),
+                }],
+                ..Self::default()
             }
         };
-
+        if let Some(rate) = args.rate {
+            config.request.rate_limit = rate;
+        }
+        if let Some(workers) = args.workers {
+            config.request.workers = workers;
+        }
+        if let Some(seconds) = args.timeout {
+            config.request.timeout = Duration::from_secs(seconds);
+        }
+        if let Some(attempts) = args.max_attempts {
+            config.retry.max_attempts = attempts;
+        }
         config.validate()?;
         Ok(config)
     }
 
     /// Validate the configuration.
+    ///
+    /// # Errors
+    /// Returns the first invalid endpoint, concurrency, timing or retry setting.
     pub fn validate(&self) -> Result<()> {
         if self.endpoints.is_empty() {
             return Err(CbrError::NoEndpoints);
         }
-
         for endpoint in &self.endpoints {
-            if endpoint.url.is_empty() {
-                return Err(CbrError::InvalidConfig(
-                    "endpoint URL cannot be empty".to_string(),
-                ));
-            }
-            if endpoint.weight == 0 {
-                return Err(CbrError::InvalidConfig(
-                    "endpoint weight must be greater than 0".to_string(),
-                ));
-            }
+            endpoint.validate()?;
         }
-
         if self.request.workers == 0 {
+            return Err(CbrError::InvalidConfig("workers must be positive".into()));
+        }
+        // Governor represents the interval between permits in nanoseconds.
+        if !(1..=1_000_000_000).contains(&self.request.rate_limit) {
             return Err(CbrError::InvalidConfig(
-                "workers must be greater than 0".to_string(),
+                "rate_limit must be in 1..=1000000000".into(),
             ));
         }
-
+        if self.request.timeout.is_zero()
+            || std::time::Instant::now()
+                .checked_add(self.request.timeout)
+                .is_none()
+        {
+            return Err(CbrError::InvalidConfig(
+                "timeout must be positive and representable".into(),
+            ));
+        }
+        if self.retry.max_attempts == 0 {
+            return Err(CbrError::InvalidConfig(
+                "max_attempts must be positive".into(),
+            ));
+        }
+        if !self.retry.multiplier.is_finite()
+            || self.retry.multiplier < 1.0
+            || self.retry.initial_backoff > self.retry.max_backoff
+            || std::time::Instant::now()
+                .checked_add(self.retry.max_backoff)
+                .is_none()
+        {
+            return Err(CbrError::InvalidConfig(
+                "expected multiplier >= 1 and initial_backoff <= max_backoff within timer limits"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
-    /// Get the rate limit as a NonZeroU32.
+    /// Get the rate limit as a non-zero integer.
+    #[must_use]
     pub fn rate_limit_nonzero(&self) -> NonZeroU32 {
         NonZeroU32::new(self.request.rate_limit).unwrap_or(NonZeroU32::MIN)
     }
 }
 
-/// Custom serde module for humantime Duration parsing.
+/// Preserve legacy strings containing just seconds alongside human durations.
 mod humantime_serde {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::time::Duration;
 
-    pub fn serialize<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&format!("{}s", duration.as_secs()))
+    pub fn serialize<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&humantime::format_duration(*duration))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        // Simple parsing: support "30s", "100ms", or just seconds as number
-        if let Some(secs) = s.strip_suffix('s') {
-            secs.parse::<u64>()
-                .map(Duration::from_secs)
-                .map_err(serde::de::Error::custom)
-        } else if let Some(ms) = s.strip_suffix("ms") {
-            ms.parse::<u64>()
-                .map(Duration::from_millis)
-                .map_err(serde::de::Error::custom)
-        } else {
-            s.parse::<u64>()
-                .map(Duration::from_secs)
-                .map_err(serde::de::Error::custom)
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if let Ok(seconds) = value.parse() {
+            return Ok(Duration::from_secs(seconds));
         }
+        humantime::parse_duration(&value).map_err(serde::de::Error::custom)
     }
 }
