@@ -5,73 +5,84 @@
 use anyhow::Result;
 use cli_batch_requester::{Args, Config, Processor};
 use console::style;
-use tracing::{error, info, Level};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+use std::process::ExitCode;
+use tokio_util::sync::CancellationToken;
+use tracing::{Level, info};
+use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    // Parse CLI arguments
+async fn main() -> ExitCode {
     let args = Args::parse_args();
-
-    // Setup logging
     setup_logging(&args);
+    match run(&args).await {
+        Ok(code) => code,
+        Err(error) => {
+            // Fatal diagnostics must stay visible even with RUST_LOG=off.
+            if args.json_logs {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"level":"ERROR","message":error.to_string()})
+                );
+            } else {
+                eprintln!("Error: {error}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    // Print banner
+async fn run(args: &Args) -> Result<ExitCode> {
     if !args.json_logs {
         print_banner();
     }
-
-    // Load configuration
-    let config = match Config::from_args(&args) {
-        Ok(c) => c,
-        Err(e) => {
-            error!("Configuration error: {}", e);
-            eprintln!("{} {}", style("Error:").red().bold(), e);
-            std::process::exit(1);
-        }
-    };
-
-    // Validate input file exists
-    if !args.input.exists() {
-        error!("Input file not found: {:?}", args.input);
-        eprintln!(
-            "{} Input file not found: {}",
-            style("Error:").red().bold(),
-            args.input.display()
-        );
-        std::process::exit(1);
-    }
-
-    // Dry run mode
-    if args.dry_run {
-        println!("\n{}", style("DRY RUN MODE").yellow().bold());
-        println!("Configuration validated successfully.\n");
-        print_config_summary(&args, &config);
-        return Ok(());
-    }
-
-    // Print configuration summary
-    if args.verbose && !args.json_logs {
-        print_config_summary(&args, &config);
-    }
-
-    // Create processor and run
-    let processor = Processor::new(config)?;
-
-    info!(
-        input = %args.input.display(),
-        output = ?args.output,
-        "Starting processing"
+    let config = Config::from_args(args)?;
+    anyhow::ensure!(
+        args.input.is_file(),
+        "Expected an input file: {}",
+        args.input.display()
     );
 
-    let result = processor
-        .process_file(
-            args.input.clone(),
-            args.output.clone(),
-            args.errors.clone(),
-            !args.no_progress && !args.json_logs,
-        )
-        .await?;
+    if args.dry_run {
+        if args.json_logs {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "validated",
+                    "endpoints": config.endpoints.len(),
+                    "request": config.request,
+                    "retry": config.retry,
+                })
+            );
+        } else {
+            println!("DRY RUN MODE");
+            print_config_summary(args, &config);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.verbose && !args.json_logs {
+        print_config_summary(args, &config);
+    }
+    let processor = Processor::new(config)?;
+    info!(input = %args.input.display(), output = ?args.output, "Starting processing");
+
+    let cancel = CancellationToken::new();
+    let processing = processor.process_file_with_cancellation(
+        args.input.clone(),
+        args.output.clone(),
+        args.errors.clone(),
+        !args.no_progress && !args.json_logs,
+        cancel.clone(),
+    );
+    tokio::pin!(processing);
+    let result = tokio::select! {
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            cancel.cancel();
+            tracing::warn!("Interrupted. Recording unfinished rows as errors.");
+            processing.await?
+        }
+        result = &mut processing => result?,
+    };
 
     // Print results
     if !args.json_logs {
@@ -95,7 +106,7 @@ async fn main() -> Result<()> {
     } else {
         // JSON output for programmatic consumption
         let json_result = serde_json::json!({
-            "status": "complete",
+            "status": if cancel.is_cancelled() { "interrupted" } else { "complete" },
             "total_processed": result.total_processed,
             "success_count": result.success_count,
             "failure_count": result.failure_count,
@@ -107,16 +118,21 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string(&json_result)?);
     }
 
-    // Exit with error code if there were failures
-    if result.failure_count > 0 && result.success_count == 0 {
-        std::process::exit(1);
+    if cancel.is_cancelled() {
+        return Ok(ExitCode::from(130));
     }
-
-    Ok(())
+    if result.failure_count > 0 && (result.success_count == 0 || args.fail_on_error) {
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn setup_logging(args: &Args) {
-    let level = if args.verbose { Level::DEBUG } else { Level::INFO };
+    let level = if args.verbose {
+        Level::DEBUG
+    } else {
+        Level::INFO
+    };
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(format!("cli_batch_requester={},cbr={}", level, level)));
@@ -124,13 +140,14 @@ fn setup_logging(args: &Args) {
     if args.json_logs {
         tracing_subscriber::registry()
             .with(filter)
-            .with(fmt::layer().json())
+            .with(fmt::layer().json().with_writer(std::io::stderr))
             .init();
     } else {
         tracing_subscriber::registry()
             .with(filter)
             .with(
                 fmt::layer()
+                    .with_writer(std::io::stderr)
                     .with_target(false)
                     .with_thread_ids(false)
                     .compact(),
@@ -160,7 +177,9 @@ fn print_banner() {
     );
     println!(
         "    {}",
-        style(format!("v{}", cli_batch_requester::VERSION)).white().dim()
+        style(format!("v{}", cli_batch_requester::VERSION))
+            .white()
+            .dim()
     );
     println!();
 }
@@ -175,13 +194,13 @@ fn print_config_summary(args: &Args, config: &Config) {
     println!("  Rate Limit: {} req/sec", config.request.rate_limit);
     println!("  Workers:    {}", config.request.workers);
     println!("  Timeout:    {:?}", config.request.timeout);
-    println!("  Retries:    {}", config.retry.max_attempts);
+    println!("  Attempts:   {}", config.retry.max_attempts);
     println!("  Endpoints:  {}", config.endpoints.len());
     for (i, ep) in config.endpoints.iter().enumerate() {
         println!(
             "    {}. {} (weight: {}, max: {})",
             i + 1,
-            ep.url,
+            ep.display_url(),
             ep.weight,
             ep.max_concurrent
         );

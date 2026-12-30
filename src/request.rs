@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 /// An API request read from the input file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiRequest {
     /// The main input content (for LLM requests).
     #[serde(default)]
@@ -33,6 +33,7 @@ pub struct ApiRequest {
 
 impl ApiRequest {
     /// Create a simple request with just input text.
+    #[must_use]
     pub fn simple(input: impl Into<String>) -> Self {
         Self {
             input: Some(input.into()),
@@ -44,6 +45,7 @@ impl ApiRequest {
     }
 
     /// Create a request with a custom body.
+    #[must_use]
     pub fn with_body(body: Value) -> Self {
         Self {
             input: None,
@@ -55,6 +57,7 @@ impl ApiRequest {
     }
 
     /// Build the request body for an LLM endpoint.
+    #[must_use]
     pub fn build_llm_body(&self, model: Option<&str>) -> Value {
         if let Some(body) = &self.body {
             // Use custom body if provided
@@ -78,10 +81,11 @@ impl ApiRequest {
     }
 
     /// Get a display string for logging.
+    #[must_use]
     pub fn display_input(&self) -> String {
         if let Some(input) = &self.input {
-            if input.len() > 50 {
-                format!("{}...", &input[..50])
+            if input.chars().nth(50).is_some() {
+                format!("{}...", input.chars().take(50).collect::<String>())
             } else {
                 input.clone()
             }
@@ -103,6 +107,14 @@ pub struct ApiResponse {
     /// The response body from the API.
     pub response: Value,
 
+    /// One-based physical input line.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub line_number: usize,
+
+    /// Extra fields from the request, kept separate from server metadata.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub request_metadata: HashMap<String, Value>,
+
     /// Response metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ResponseMetadata>,
@@ -117,21 +129,25 @@ pub struct ResponseMetadata {
     /// Response latency in milliseconds.
     pub latency_ms: u64,
 
-    /// Number of retry attempts.
+    /// Total attempts, including the initial request.
     pub attempts: u32,
 }
 
 impl ApiResponse {
     /// Create a new API response.
+    #[must_use]
     pub fn new(input: Option<String>, response: Value) -> Self {
         Self {
             input,
             response,
             metadata: None,
+            line_number: 0,
+            request_metadata: HashMap::new(),
         }
     }
 
     /// Add metadata to the response.
+    #[must_use]
     pub fn with_metadata(mut self, metadata: ResponseMetadata) -> Self {
         self.metadata = Some(metadata);
         self
@@ -149,6 +165,10 @@ pub struct ErrorResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
 
+    /// Extra fields from the request, kept separate from server metadata.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub request_metadata: HashMap<String, Value>,
+
     /// Error message.
     pub error: String,
 
@@ -157,19 +177,24 @@ pub struct ErrorResponse {
     pub status_code: Option<u16>,
 
     /// Line number in the input file.
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub line_number: usize,
 
     /// Number of attempts made.
     pub attempts: u32,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde predicate signature"
+)]
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
 impl ErrorResponse {
     /// Create a new error response.
+    #[must_use]
     pub fn new(request: &ApiRequest, error: impl Into<String>, attempts: u32) -> Self {
         Self {
             input: request.input.clone(),
@@ -177,11 +202,13 @@ impl ErrorResponse {
             error: error.into(),
             status_code: None,
             line_number: request.line_number,
+            request_metadata: request.metadata.clone(),
             attempts,
         }
     }
 
     /// Set the HTTP status code.
+    #[must_use]
     pub fn with_status(mut self, status: u16) -> Self {
         self.status_code = Some(status);
         self
@@ -199,6 +226,7 @@ pub enum RequestResult {
 
 impl RequestResult {
     /// Check if this is a success.
+    #[must_use]
     pub fn is_success(&self) -> bool {
         matches!(self, Self::Success(_))
     }
@@ -218,9 +246,9 @@ mod tests {
     #[test]
     fn test_build_llm_body() {
         let req = ApiRequest::simple("Test input");
-        let body = req.build_llm_body(Some("gpt-4"));
+        let body = req.build_llm_body(Some("example-model"));
 
-        assert_eq!(body["model"], "gpt-4");
+        assert_eq!(body["model"], "example-model");
         assert_eq!(body["messages"][0]["content"], "Test input");
     }
 
@@ -228,7 +256,7 @@ mod tests {
     fn test_custom_body() {
         let custom = serde_json::json!({"custom": "data"});
         let req = ApiRequest::with_body(custom.clone());
-        let body = req.build_llm_body(Some("gpt-4"));
+        let body = req.build_llm_body(Some("example-model"));
 
         assert_eq!(body, custom);
     }

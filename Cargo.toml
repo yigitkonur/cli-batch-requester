@@ -1,15 +1,15 @@
 [package]
 name = "cli-batch-requester"
 version = "1.0.0"
-edition = "2021"
+edition = "2024"
 authors = ["Yiğit Konur <yigit@wope.com>"]
-description = "High-performance async API client with load balancing — 10K+ req/sec for LLM batch processing"
+description = "Streaming JSONL batch API client with load balancing and retries"
 repository = "https://github.com/yigitkonur/cli-batch-requester"
 license = "MIT"
 keywords = ["api", "llm", "load-balancing", "async", "batch-processing"]
 categories = ["command-line-utilities", "asynchronous", "web-programming"]
 readme = "README.md"
-rust-version = "1.75"
+rust-version = "1.88"
 
 [[bin]]
 name = "cbr"
@@ -20,45 +20,31 @@ name = "cli_batch_requester"
 path = "src/lib.rs"
 
 [dependencies]
-# Async runtime
-tokio = { version = "1.43", features = ["full", "tracing"] }
-tokio-stream = "0.1"
-
-# HTTP client
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "stream"] }
-
-# Serialization
+tokio = { version = "1.55", features = ["fs", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "gzip", "brotli"] }
+httpdate = "1"
+humantime = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-
-# CLI
-clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
-
-# Logging & Tracing
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-
-# Error handling
 thiserror = "2.0"
 anyhow = "1.0"
-
-# Utilities
-rand = "0.9"
-chrono = { version = "0.4", features = ["serde"] }
+rand = "0.10"
 futures = "0.3"
-parking_lot = "0.12"
-governor = "0.8"
-nonzero_ext = "0.3"
-
-# Progress & UI
-indicatif = { version = "0.17", features = ["tokio"] }
-console = "0.15"
+governor = { version = "0.10", default-features = false, features = ["std"] }
+same-file = "1"
+indicatif = "0.18"
+console = "0.16"
 
 [dev-dependencies]
-tokio-test = "0.4"
+tokio = { version = "1.55", features = ["process"] }
 wiremock = "0.6"
-tempfile = "3.15"
-criterion = { version = "0.5", features = ["async_tokio"] }
+tempfile = "3"
+criterion = "0.8"
 
 [profile.release]
 lto = "thin"

@@ -1,6 +1,6 @@
 //! Throughput benchmarks for CLI Batch Requester.
 
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 fn benchmark_request_parsing(c: &mut Criterion) {
     let sample_json = r#"{"input": "What is the capital of France?"}"#;
