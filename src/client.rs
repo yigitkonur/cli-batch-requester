@@ -119,7 +119,8 @@ impl ApiClient {
             let slot = balancer.reserve(previous.as_ref()).await;
             self.limiter.until_ready().await;
             let endpoint = &slot.endpoint;
-            // A concurrent response may have set Retry-After while waiting for rate.
+            // A concurrent response may have set Retry-After during the rate wait.
+            // Discard that token so the next send still requires a fresh one.
             if !endpoint.should_retry(crate::endpoint::COOLDOWN) {
                 continue;
             }
@@ -267,9 +268,18 @@ async fn error_preview(mut response: Response) -> String {
                 let take = chunk.len().min(LIMIT - bytes.len());
                 bytes.extend_from_slice(&chunk[..take]);
                 if take < chunk.len() {
-                    let valid =
-                        std::str::from_utf8(&bytes).map_or_else(|e| e.valid_up_to(), str::len);
-                    return format!("{}...", String::from_utf8_lossy(&bytes[..valid]));
+                    // Preserve malformed bytes for lossy decoding. Only discard
+                    // a partial character at the preview boundary.
+                    let mut offset = 0;
+                    while let Err(error) = std::str::from_utf8(&bytes[offset..]) {
+                        offset += error.valid_up_to();
+                        let Some(len) = error.error_len() else {
+                            bytes.truncate(offset);
+                            break;
+                        };
+                        offset += len;
+                    }
+                    return format!("{}...", String::from_utf8_lossy(&bytes));
                 }
             }
             Ok(None) => return String::from_utf8_lossy(&bytes).into_owned(),

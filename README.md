@@ -76,6 +76,7 @@ Without a config file, `CBR_ENDPOINT_URL` defaults to `http://localhost:8080/v1/
 
 - Each endpoint has a positive `weight` (default 1) and `max_concurrent` (default 100). Selection is weighted among available endpoints. Busy workers wait for capacity. HTTP connections are pooled with HTTP/2 support when negotiated. Redirects are disabled.
 - A shared rate limiter applies to **every attempt** and allows an initial burst of one second's quota. Network failures, HTTP 429 and 5xx are retried. Other statuses are terminal. Three consecutive transient failures trigger a 30-second cooldown. When all endpoints are cooling down, work waits.
+- If another response puts the selected endpoint on hold while a worker waits for a rate token, the worker discards that token and waits for a fresh one. This can reduce throughput briefly. Only sent attempts count toward the retry limit.
 - Retry delays start at `retry.initial_backoff` (100ms), grow by `retry.multiplier` (2), include ±25% jitter and are capped at `retry.max_backoff` (10s). A valid `Retry-After` in seconds or HTTP-date sets a minimum wait for that endpoint and the retry. Another available endpoint is preferred on retry.
 - A timeout or interruption may occur after the server received the POST. For operations with side effects, use the service's idempotency mechanism or set `--max-attempts 1`.
 

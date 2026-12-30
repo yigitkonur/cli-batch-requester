@@ -178,6 +178,28 @@ async fn unicode_client_errors_do_not_disable_an_endpoint() {
 }
 
 #[tokio::test]
+async fn error_preview_keeps_text_after_invalid_bytes_and_drops_a_split_character() {
+    let server = MockServer::start().await;
+    let mut body = b"ab\xff".to_vec();
+    body.extend_from_slice("€".repeat(200).as_bytes());
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_bytes(body))
+        .mount(&server)
+        .await;
+    let batch = Batch::new(
+        r#"{"input":"bad"}"#,
+        json!({"endpoints":[{"url":server.uri()}]}),
+    );
+    let out = run(&mut batch.command(), 1).await;
+    batch.assert_count(&summary(&out), 0, 1);
+    // 3 prefix bytes + 165 complete euro signs + 2 bytes of the next sign.
+    assert_eq!(
+        batch.rows("bad")[0]["error"],
+        format!("HTTP 400: ab�{}...", "€".repeat(165))
+    );
+}
+
+#[tokio::test]
 async fn invalid_lines_stay_local_and_mixed_exit_is_configurable() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
